@@ -50,7 +50,7 @@ A one-liner works on perfect data and breaks the moment timestamp formats vary. 
 **Space-separated timestamps are handled by a mandatory second-pass regex.**
 
 **File:** `log_analyzer.py`  
-**Location:** `SPACED_TS_PATTERN` (defined near line 41) and its use inside `parse_line()` (around line 110).
+**Location:** `SPACED_TS_PATTERN` (defined at line 62) and its use inside `parse_line()` (line 285).
 
 Timestamps like `2024/03/15 14:23:01` and `15-Mar-2024 14:23:01` contain a space. The primary `MAIN_PATTERN` uses `\S+` to capture a single-token timestamp — which means it grabs only the date half (`2024/03/15`), leaves `14:23:01` as the next token, and then fails to match it as an IPv4 address. The entire match fails.
 

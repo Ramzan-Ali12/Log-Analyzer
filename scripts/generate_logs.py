@@ -182,14 +182,24 @@ def gen_json(dt: datetime, ip: str, method: str, path: str, status: int, ms: flo
 
 
 def gen_missing_status(dt: datetime, ip: str, method: str, path: str, ms: float) -> str:
-    """Line where the status field is '-' (service crashed before writing it)."""
+    """
+    Line where the status field is absent or replaced with '-'.
+
+    Two variants are generated equally:
+      - dash ('-') variant: parseable, status stored as None
+      - omitted variant:    truly absent field; analyzer counts it as malformed,
+                            exercising the graceful-skip path
+    """
     ts = fmt_timestamp(dt)
     rt = fmt_response_time(ms)
-    return f"{ts} {ip} {method} {path} - {rt}"
+    if random.random() < 0.5:
+        return f"{ts} {ip} {method} {path} - {rt}"
+    # Truly omit the status field — five-field line, no status token at all
+    return f"{ts} {ip} {method} {path} {rt}"
 
 
 def gen_malformed() -> str:
-    """Realistic noise: blank lines, stack traces, partial writes, garbage."""
+    """Realistic noise: blank lines, stack traces, partial writes, garbage, bad JSON."""
     choices = [
         "",                              # blank
         "",                              # extra blank weight
@@ -200,6 +210,12 @@ def gen_malformed() -> str:
         (f"192.168.1.{random.randint(1,20)} - - "
          f"[15/Mar/2024:{random.randint(0,23):02d}:{random.randint(0,59):02d}:{random.randint(0,59):02d} +0000] "
          f'"GET /legacy HTTP/1.1" 200 1234'),
+        # Truncated / invalid JSON — exercises the malformed_json skip path
+        random.choice([
+            '{"timestamp": "2024-03-15T14:23:01Z", "ip": "10.0.0',   # cut off
+            '{"method": "POST", "path": "/api/login"',                # no closing brace
+            '{invalid json: true}',                                    # bad key quoting
+        ]),
         # Random garbage
         "".join(random.choices(
             string.ascii_letters + string.digits + " /:.-_",
@@ -216,13 +232,14 @@ def gen_malformed() -> str:
 def generate(n_lines: int, out_path: str, seed: int) -> None:
     random.seed(seed)
 
-    # Spread traffic over ~8 hours with a realistic burst pattern
+    # Inter-arrival mean = 1/3 s → 5 000 lines ≈ 28 min of traffic,
+    # 100 000 lines ≈ 9 hours. Spread is proportional to n_lines.
     start = datetime(2024, 3, 15, 8, 0, 0, tzinfo=timezone.utc)
     dt = start
 
     with open(out_path, "w") as f:
         for _ in range(n_lines):
-            # Time advances by a random inter-arrival gap
+            # Time advances by a random inter-arrival gap (mean ≈ 0.33 s)
             dt += timedelta(seconds=random.expovariate(3))
 
             ip     = random.choices(ALL_IPS, weights=IP_WEIGHTS)[0]
@@ -244,7 +261,7 @@ def generate(n_lines: int, out_path: str, seed: int) -> None:
 
             f.write(line + "\n")
 
-    print(f"Generated {n_lines:,} lines → {out_path}")
+    print(f"Generated {n_lines:,} lines -> {out_path}")
 
 
 def main() -> None:

@@ -76,6 +76,61 @@ SPACED_TS_PATTERN = re.compile(
     re.VERBOSE,
 )
 
+# Patterns for lines where the status code is entirely absent.
+# Response time MUST carry an explicit unit (ms or s) to avoid mistaking a
+# 3-digit bare integer for a status code.
+MAIN_NO_STATUS_PATTERN = re.compile(
+    r"""^
+    (?P<timestamp>\S+)
+    \s+
+    (?P<ip>\d{1,3}(?:\.\d{1,3}){3})
+    \s+
+    (?P<method>GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|CONNECT|TRACE)
+    \s+
+    (?P<path>\S+)
+    \s+
+    (?P<response>[\d.]+(?:ms|s))                   # explicit unit required
+    \s*$
+    """,
+    re.VERBOSE,
+)
+
+SPACED_NO_STATUS_PATTERN = re.compile(
+    r"""^
+    (?P<timestamp>\S+\s+\S+)
+    \s+
+    (?P<ip>\d{1,3}(?:\.\d{1,3}){3})
+    \s+
+    (?P<method>GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|CONNECT|TRACE)
+    \s+
+    (?P<path>\S+)
+    \s+
+    (?P<response>[\d.]+(?:ms|s))
+    \s*$
+    """,
+    re.VERBOSE,
+)
+
+# Apache Combined Log Format:
+# 192.168.1.1 - - [15/Mar/2024:14:23:01 +0000] "GET /path HTTP/1.1" 200 1234
+APACHE_CLF_PATTERN = re.compile(
+    r"""^
+    (?P<ip>\d{1,3}(?:\.\d{1,3}){3})
+    \s+ - \s+ - \s+
+    \[(?P<timestamp>[^\]]+)\]
+    \s+
+    "(?P<method>GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|CONNECT|TRACE)
+    \s+
+    (?P<path>\S+)
+    [^"]*"
+    \s+
+    (?P<status>\d{3}|-)
+    \s+
+    \d+                                            # response bytes (not time)
+    """,
+    re.VERBOSE,
+)
+
 # ---------------------------------------------------------------------------
 # Data structures
 # ---------------------------------------------------------------------------
@@ -131,6 +186,7 @@ def parse_timestamp(raw: str) -> Optional[datetime]:
         "%Y/%m/%d %H:%M:%S",     # 2024/03/15 14:23:01
         "%d-%b-%Y %H:%M:%S",     # 15-Mar-2024 14:23:01
         "%Y-%m-%d %H:%M:%S",     # 2024-03-15 14:23:01
+        "%d/%b/%Y:%H:%M:%S %z",  # 15/Mar/2024:14:23:01 +0000  (Apache CLF)
     ]
     for fmt in formats:
         try:
@@ -236,6 +292,53 @@ def parse_line(raw: str, line_number: int) -> Tuple[Optional[LogEntry], Optional
             path=m.group("path"),
             status=int(status_str) if status_str != "-" else None,
             response_ms=parse_response_ms(m.group("response")),
+            raw_line=raw,
+            line_number=line_number,
+        ), None
+
+    # --- Missing status code — single-token timestamp ---
+    # Response time must have an explicit unit (ms/s) to avoid confusing a
+    # 3-digit bare integer for a status code.
+    m = MAIN_NO_STATUS_PATTERN.match(line)
+    if m:
+        return LogEntry(
+            timestamp=parse_timestamp(m.group("timestamp")),
+            ip=m.group("ip"),
+            method=m.group("method"),
+            path=m.group("path"),
+            status=None,
+            response_ms=parse_response_ms(m.group("response")),
+            raw_line=raw,
+            line_number=line_number,
+        ), None
+
+    # --- Missing status code — space-separated timestamp ---
+    m = SPACED_NO_STATUS_PATTERN.match(line)
+    if m:
+        return LogEntry(
+            timestamp=parse_timestamp(m.group("timestamp")),
+            ip=m.group("ip"),
+            method=m.group("method"),
+            path=m.group("path"),
+            status=None,
+            response_ms=parse_response_ms(m.group("response")),
+            raw_line=raw,
+            line_number=line_number,
+        ), None
+
+    # --- Apache Combined Log Format ---
+    # ip - - [timestamp] "METHOD path proto" status bytes
+    # No response time is present; status is parsed, response_ms stays None.
+    m = APACHE_CLF_PATTERN.match(line)
+    if m:
+        status_str = m.group("status")
+        return LogEntry(
+            timestamp=parse_timestamp(m.group("timestamp")),
+            ip=m.group("ip"),
+            method=m.group("method"),
+            path=m.group("path"),
+            status=int(status_str) if status_str != "-" else None,
+            response_ms=None,
             raw_line=raw,
             line_number=line_number,
         ), None
@@ -432,6 +535,15 @@ def report_plain(entries: List[LogEntry], stats: ParseStats, analysis: Dict, top
     for method, count in sorted(analysis.get("method_counts", {}).items()):
         print(f"  {method:<8} {count:,}")
 
+    hourly = analysis.get("hourly", [])
+    if hourly:
+        print()
+        print("TRAFFIC BY HOUR")
+        max_h = max(c for _, c in hourly) or 1
+        for bucket, count in hourly:
+            bar = "█" * max(1, int(count / max_h * 28))
+            print(f"  {bucket}  {bar:<28}  {count:,}")
+
     if skipped:
         print()
         print(f"SKIPPED LINE REASONS  ({skipped:,} total)")
@@ -543,6 +655,22 @@ def report_rich(entries: List[LogEntry], stats: ParseStats, analysis: Dict, top_
     for method, count in sorted(analysis.get("method_counts", {}).items()):
         m_t.add_row(method, f"{count:,}")
     console.print(m_t)
+    console.print()
+
+    # Hourly traffic
+    hourly = analysis.get("hourly", [])
+    if hourly:
+        console.rule("[yellow]Traffic by Hour[/]")
+        h_t = Table(show_header=True, box=rich_box.SIMPLE_HEAVY)
+        h_t.add_column("Hour")
+        h_t.add_column("Requests", justify="right")
+        h_t.add_column("Bar")
+        max_h = max(c for _, c in hourly) or 1
+        for bucket, count in hourly:
+            bar_len = max(1, int(count / max_h * 28))
+            h_t.add_row(bucket, f"{count:,}", f"[cyan]{'█' * bar_len}[/]")
+        console.print(h_t)
+        console.print()
 
     # Skipped breakdown
     if skipped:
@@ -566,6 +694,14 @@ def report_rich(entries: List[LogEntry], stats: ParseStats, analysis: Dict, top_
 # ---------------------------------------------------------------------------
 
 def main() -> None:
+    # Force UTF-8 stdout so block-drawing characters render correctly on
+    # Windows terminals that default to a legacy code page (cp1252 etc.).
+    # AttributeError guard covers edge cases where stdout is not a TextIOWrapper.
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except AttributeError:
+        pass
+
     parser = argparse.ArgumentParser(
         description="Analyze web server log files with mixed formats.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
